@@ -1,0 +1,11 @@
+
+    #add-edit-dialog, #status-dialog, #capture-dialog {
+        padding: 1 2;
+        width: 60;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+    }
+    #capture-dialog { text-align: center; }
+    .button-bar { width: 100%; align: center middle; }
+    

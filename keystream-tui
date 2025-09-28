@@ -1,0 +1,232 @@
+#!/usr/bin/env python
+import subprocess
+import yaml
+from pathlib import Path
+from textual.app import App, ComposeResult
+from textual.widgets import Header, Footer, DataTable, Button, Input, Label, Static, Select
+from textual.containers import Vertical, Horizontal
+from textual.screen import ModalScreen
+from textual.binding import Binding
+
+CONFIG_PATH = Path.home() / ".config/keystream/config.yaml"
+
+class StatusPopup(ModalScreen):
+    def __init__(self, message):
+        self.message = message
+        super().__init__()
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Label(self.message, id="status-message"),
+            Button("OK", variant="primary"),
+            id="status-dialog"
+        )
+    def on_button_pressed(self) -> None:
+        self.app.pop_screen()
+
+class CaptureKeyScreen(ModalScreen):
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Label("Press the desired key combination now...", id="capture-label"),
+            Static("Capturing...", id="capture-status"),
+            id="capture-dialog",
+        )
+
+    def on_mount(self) -> None:
+        self.set_timer(0.1, self.capture_key)
+
+    def capture_key(self) -> None:
+        status_widget = self.query_one("#capture-status")
+        try:
+            status_widget.update("Waiting for `keyd -m`...")
+            result = subprocess.run(
+                ['keyd', '-m'], capture_output=True, text=True, check=True, timeout=15
+            )
+            combo = result.stdout.strip().split('\n')[0]
+            self.dismiss(combo)
+        except FileNotFoundError:
+            self.dismiss("Error: `keyd` command not found.")
+        except subprocess.TimeoutExpired:
+            self.dismiss(None) # Dismiss with no result on timeout
+        except Exception as e:
+            self.dismiss(f"Error: {e}")
+
+class AddEditBindingScreen(ModalScreen):
+    def __init__(self, binding_data=None):
+        self.binding_data = binding_data or {}
+        super().__init__()
+
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Label("ID (unique name):"),
+            Input(self.binding_data.get('id', ''), id="input-id"),
+            Label("Key Combination (press 'c' to capture):"),
+            Input(self.binding_data.get('combo', ''), id="input-combo"),
+            Label("Action Type:"),
+            Select([("command", "Command"), ("text", "Text")], value=self.binding_data.get('action', {}).get('type', 'command'), id="select-type"),
+            Label("Command or Text:"),
+            Input(self.binding_data.get('action', {}).get('exec') or self.binding_data.get('action', {}).get('content', ''), id="input-payload"),
+            Horizontal(
+                Button("Save", variant="primary", id="btn-save"),
+                Button("Cancel", id="btn-cancel"),
+                classes="button-bar"
+            ),
+            id="add-edit-dialog"
+        )
+    
+    async def on_key(self, event) -> None:
+        if event.key == "c" and self.query_one("#input-combo").has_focus:
+            captured_combo = await self.app.push_screen_wait(CaptureKeyScreen())
+            if captured_combo:
+                self.query_one("#input-combo").value = captured_combo
+    
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-save":
+            new_data = {
+                'id': self.query_one("#input-id").value,
+                'combo': self.query_one("#input-combo").value,
+                'action': {
+                    'type': self.query_one("#select-type").value,
+                },
+                'enabled': self.binding_data.get('enabled', True)
+            }
+            if new_data['action']['type'] == 'command':
+                new_data['action']['exec'] = self.query_one("#input-payload").value
+            else:
+                new_data['action']['content'] = self.query_one("#input-payload").value
+            
+            if not all([new_data['id'], new_data['combo'], self.query_one("#input-payload").value]):
+                self.app.push_screen(StatusPopup("ID, Combination, and Action cannot be empty."))
+                return
+
+            self.dismiss(new_data)
+        elif event.button.id == "btn-cancel":
+            self.dismiss(None)
+
+
+class KeystreamTUI(App):
+    CSS_PATH = "style.css"
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("a", "add_binding", "Add"),
+        Binding("e", "edit_binding", "Edit"),
+        Binding("d", "delete_binding", "Delete"),
+        Binding("t", "toggle_binding", "Toggle"),
+        Binding("r", "reload_daemon", "Reload Daemon"),
+    ]
+
+    def __init__(self):
+        super().__init__()
+        self.config = {}
+        self.load_config()
+
+    def load_config(self):
+        try:
+            with open(CONFIG_PATH, 'r') as f:
+                self.config = yaml.safe_load(f)
+            if not self.config or 'bindings' not in self.config:
+                self.config = {'devices': [], 'bindings': []}
+        except FileNotFoundError:
+            self.config = {'devices': [], 'bindings': []}
+
+    def save_config(self):
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_PATH, 'w') as f:
+            yaml.dump(self.config, f, sort_keys=False)
+        self.reload_table()
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield DataTable(id="bindings-table")
+        yield Footer()
+
+    def on_mount(self) -> None:
+        self.reload_table()
+
+    def reload_table(self):
+        table = self.query_one(DataTable)
+        table.clear(columns=True)
+        table.add_columns("ID", "Enabled", "Combination", "Action")
+        for binding in self.config.get('bindings', []):
+            action = binding.get('action', {})
+            action_str = f"{action.get('type', 'N/A')}: {action.get('exec') or action.get('content', '')}"
+            table.add_row(
+                binding.get('id', 'N/A'),
+                str(binding.get('enabled', False)),
+                binding.get('combo', 'N/A'),
+                action_str,
+                key=binding.get('id')
+            )
+    
+    async def action_add_binding(self):
+        new_binding = await self.push_screen_wait(AddEditBindingScreen())
+        if new_binding:
+            self.config['bindings'].append(new_binding)
+            self.save_config()
+
+    async def action_edit_binding(self):
+        table = self.query_one(DataTable)
+        if not table.row_count: return
+        
+        row_key = table.cursor_row
+        binding_id = table.get_row_at(row_key)[0]
+        
+        binding_to_edit = next((b for b in self.config['bindings'] if b['id'] == binding_id), None)
+        if not binding_to_edit: return
+
+        updated_binding = await self.push_screen_wait(AddEditBindingScreen(binding_to_edit))
+        if updated_binding:
+            for i, b in enumerate(self.config['bindings']):
+                if b['id'] == binding_id:
+                    self.config['bindings'][i] = updated_binding
+                    break
+            self.save_config()
+
+    def action_delete_binding(self):
+        table = self.query_one(DataTable)
+        if not table.row_count: return
+
+        row_key = table.cursor_row
+        binding_id = table.get_row_at(row_key)[0]
+        
+        self.config['bindings'] = [b for b in self.config['bindings'] if b['id'] != binding_id]
+        self.save_config()
+
+    def action_toggle_binding(self):
+        table = self.query_one(DataTable)
+        if not table.row_count: return
+        
+        row_key = table.cursor_row
+        binding_id = table.get_row_at(row_key)[0]
+
+        for binding in self.config['bindings']:
+            if binding['id'] == binding_id:
+                binding['enabled'] = not binding.get('enabled', False)
+                break
+        self.save_config()
+
+    def action_reload_daemon(self):
+        try:
+            subprocess.run(['sudo', 'systemctl', 'reload', 'keystreamd.service'], check=True)
+            self.push_screen(StatusPopup("Daemon reloaded successfully."))
+        except (FileNotFoundError, subprocess.CalledProcessError) as e:
+            self.push_screen(StatusPopup(f"Failed to reload daemon: {e}"))
+
+
+if __name__ == "__main__":
+    # Create CSS file for styling
+    css = """
+    #add-edit-dialog, #status-dialog, #capture-dialog {
+        padding: 1 2;
+        width: 60;
+        height: auto;
+        border: thick $primary;
+        background: $surface;
+    }
+    #capture-dialog { text-align: center; }
+    .button-bar { width: 100%; align: center middle; }
+    """
+    with open("style.css", "w") as css_file:
+        css_file.write(css)
+    
+    app = KeystreamTUI()
+    app.run()

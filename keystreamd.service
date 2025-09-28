@@ -1,0 +1,17 @@
+[Unit]
+Description=Keystream Universal Key Remapper Daemon
+Wants=systemd-udev-settle.service
+After=systemd-udev-settle.service
+
+[Service]
+# This daemon must run as root to access /dev/input and create virtual devices.
+User=root
+# The ExecStart path should point to your python executable and the script location.
+ExecStart=/usr/bin/python /usr/local/bin/keystreamd.py
+Restart=always
+RestartSec=3
+# SIGHUP is used to trigger a configuration reload.
+ExecReload=/bin/kill -HUP $MAINPID
+
+[Install]
+WantedBy=multi-user.target
